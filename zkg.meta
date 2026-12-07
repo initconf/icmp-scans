@@ -1,6 +1,12 @@
 [package]
-description=icmp-scans 
+summary = Detects ICMP address scans: echo, timestamp, information and address mask sweeps.
+description =
+    Raises a notice when a source sends ICMP requests to a threshold of
+    different hosts, and a summary of how many hosts it reached. Counting
+    is done on a proxy on a cluster. An optional policy adds a drop action.
+credits = Aashish Sharma
 script_dir = scripts
-version = 2.0 
-tags = ftp, bruteforce, scan 
-test_command = ( cd tests && btest -d )
+tags = icmp, scan, ping sweep, notice, cluster
+depends =
+    zeek >=8.1.0
+test_command = cd tests && btest -d

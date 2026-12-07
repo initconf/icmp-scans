@@ -1,20 +1,32 @@
+## Detects ICMP address scans: a source that sends echo, timestamp,
+## information or address mask requests to many different hosts.
+##
+## On a cluster every worker sends each new (source, destination) pair to
+## one proxy, chosen by the source address (Cluster::publish_hrw). The
+## proxy keeps the counts and raises the notices.
+
+@load base/frameworks/notice
+@load base/frameworks/cluster
 
 module ICMP;
 
 export {
 
         redef enum Notice::Type += {
-                ICMPAsymPayload,        # payload in echo req-resp not the same
+                ICMPAsymPayload,        # not raised
                 ICMPConnectionPair,     # too many ICMPs between hosts
+                ## Echo requests to scan_threshold different hosts.
                 ICMPAddressScan,
-		TimestampScan, 
-		InfoRequestScan, 
-		AddressMaskScan, 
-		ScanSummary, 
-
-                # The following isn't presently sufficiently useful due
-                # to cold start and packet drops.
-                # ICMPUnpairedEchoReply,        # no EchoRequest seen for EchoReply
+                ## Timestamp requests or replies with scan_threshold different hosts.
+                TimestampScan,
+                ## Information requests or replies with scan_threshold different hosts.
+                InfoRequestScan,
+                ## Address mask requests or replies with scan_threshold different hosts.
+                AddressMaskScan,
+                ## How many hosts a source reached in total; raised when
+                ## its entry expires and when Zeek stops.
+                ScanSummary,
+                RFC1918Scan,            # not raised
         };
 
         # Whether to log detailed information icmp.log.
@@ -22,8 +34,10 @@ export {
 
         # ICMP scan detection.
         const detect_scans = T &redef;
+        ## Different hosts after which a source is reported.
         const scan_threshold = 25 &redef;
-	const scan_summary_trigger = 25 &redef;
+        ## Different hosts from which on a source gets a ScanSummary.
+        const scan_summary_trigger = 25 &redef;
 
         # Analysis of connection pairs.
         const detect_conn_pairs = F &redef;     # switch for connection pair
@@ -31,80 +45,64 @@ export {
         const conn_pair_threshold = 200 &redef;
 
         global conn_pair:table[addr] of set[addr] &create_expire = 1 day;
-        global conn_pair_thresh_reached: table[addr] of bool &default=F;
+        global conn_pair_thresh_reached: table[addr] of bool &default=F &create_expire = 1 day;
 
-	global scan_summary: function(t: table[addr] of set[addr], orig: addr): interval; 
+        global scan_summary: function(t: table[addr] of set[addr], orig: addr): interval;
 
+        ## Source -> the hosts it sent to. Kept by the proxy on a cluster.
         global distinct_peers: table[addr] of set[addr]
                 &read_expire = 1 days  &expire_func=scan_summary &redef;
 
-        global shut_down_thresh_reached: table[addr] of bool &default=F;
+        ## Sources that have been reported; a source is reported again
+        ## after a day if it is still scanning.
+        global shut_down_thresh_reached: table[addr] of bool &default=F &create_expire = 1 day;
 
-
-
+        ## Sources that are never reported.
         const skip_scan_sources = {
                 255.255.255.255,        # who knows why we see these, but we do
-
-                # AltaVista.  Here just as an example of what sort of things
-                # you might list.
-                #test-scooter.av.pa-x.dec.com,
         } &redef;
 
-         const skip_scan_nets: set[subnet] = {} &redef;
+        ## Networks whose hosts are never reported as sources, for example
+        ## your monitoring servers.
+        const skip_scan_nets: set[subnet] = {} &redef;
 
-	global track_icmp_echo_request : function(cid: conn_id, icmp: icmp_info ) ; 
+        ## Sent to the node that counts: orig sent an ICMP message of this
+        ## type to resp. Echo requests are sent as type 8, also over IPv6.
+        global ICMP::probe: event(orig: addr, resp: addr, itype: count);
 
-	global ICMP::w_m_icmp_echo_request: event(cid: conn_id, icmp: icmp_info) ; 
-	global ICMP::m_w_shut_down_thresh_reached: event(ip: addr);  
-	global ICMP::w_m_icmp_sent: event(c: connection, icmp: icmp_info)   ; 
-
-
+        ## The counts are kept by a proxy on a cluster and by the single
+        ## process otherwise.
+        global is_authoritative: function(): bool;
 }
 
+function is_authoritative(): bool
+{
+        return ! Cluster::is_enabled() || Cluster::local_node_type() == Cluster::PROXY;
+}
 
-@if ( Cluster::is_enabled() )
-
-@if ( Cluster::local_node_type() == Cluster::MANAGER)
-event zeek_init()
-        {
-        Broker::auto_publish(Cluster::worker_topic, ICMP::m_w_shut_down_thresh_reached) ;
-        }
-@else
-event zeek_init()
-        {
-        Broker::auto_publish(Cluster::manager_topic, ICMP::w_m_icmp_echo_request);
-        Broker::auto_publish(Cluster::manager_topic, ICMP::w_m_icmp_sent);
-        }
-@endif
-
-
-@endif
-
-
-@if ( ! Cluster::is_enabled() || Cluster::local_node_type() == Cluster::MANAGER)
+function skipped(orig: addr): bool
+{
+        return orig in ICMP::skip_scan_sources || orig in ICMP::skip_scan_nets;
+}
 
 function scan_summary(t: table[addr] of set[addr], orig: addr): interval
-	{
+{
         local num_distinct_peers = orig in t ? |t[orig]| : 0;
 
-	print fmt("%s", |t[orig]|); 
-
-        if ( num_distinct_peers >= scan_summary_trigger )
+        if ( num_distinct_peers >= scan_summary_trigger && ! skipped(orig) )
                 NOTICE([$note=ScanSummary, $src=orig, $n=num_distinct_peers,
                         $msg=fmt("%s scanned a total of %d hosts",
                                         orig, num_distinct_peers)]);
         return 0 secs;
-	}
+}
 
-
+# Counts resp for orig; T when orig has just reached the threshold.
 function check_scan(orig: addr, resp: addr):bool
-	{
-
-	log_reporter(fmt("check_scan: %s", orig),5) ; 
-
+{
 	 if ( detect_scans && (orig !in ICMP::distinct_peers || resp !in ICMP::distinct_peers[orig]) )
-                {
-                if ( orig !in ICMP::distinct_peers ) {
+            {
+                if ( orig !in ICMP::distinct_peers )
+                        {
                         local empty_peer_set: set[addr] ;
                         ICMP::distinct_peers[orig] = empty_peer_set;
                         }
@@ -113,70 +111,54 @@ function check_scan(orig: addr, resp: addr):bool
                         add ICMP::distinct_peers[orig][resp];
 
                 if ( ! ICMP::shut_down_thresh_reached[orig] &&
-                     orig !in ICMP::skip_scan_sources &&
-                     orig !in ICMP::skip_scan_nets &&
+                     ! skipped(orig) &&
                      |ICMP::distinct_peers[orig]| >= scan_threshold )
-			return T ;
-		} 
-	return F ; 
-	} 
+			                return T ;
+	        }
 
+	return F ;
+}
 
+function format_msg(ip: addr): string
+    {
+    local hot_subnet: table[subnet] of set[addr];
+    local msg = "Subnet summary for scan\n--------------------------" ;
 
-event ICMP::m_w_shut_down_thresh_reached(ip: addr)
-	{
-	log_reporter(fmt("m_w_shut_down_thresh_reached: %s", ip), 5); 
+            for (dst in distinct_peers[ip])
+            {
+                    local dst_subnet = mask_addr(dst, 24);
 
-	if (ip !in ICMP::shut_down_thresh_reached) 
-		ICMP::shut_down_thresh_reached[ip]  = T ; 
+                    if (dst_subnet !in hot_subnet)
+                            hot_subnet[dst_subnet]=set();
 
-	} 
+                    add hot_subnet[dst_subnet] [dst] ;
+            }
 
-@endif 
+            for (s in hot_subnet)
+            {
+                msg += "\n" + fmt ("%s has %s IPs", cat(s), |hot_subnet[s]|) ;
+            }
 
-event icmp_echo_request(c: connection , info: icmp_info , id: count , seq: count , payload: string )
+        return msg ;
+    }
+
+function track_icmp_echo_request(orig: addr, resp: addr)
 {
+          if (check_scan(orig, resp))
+            {
+                    ICMP::shut_down_thresh_reached[orig] = T;
 
-	log_reporter(fmt("icmp_echo_request: %s", c$id$orig_h), 5); 
-
-	#if (ICMP::shut_down_thresh_reached[icmp$orig_h])
-	#	return ; 
-
-	event ICMP::w_m_icmp_echo_request(c$id, info) ; 
-} 
-
-
-@if ( ! Cluster::is_enabled() || Cluster::local_node_type() == Cluster::MANAGER)
-
-event w_m_icmp_echo_request(cid: conn_id, icmp: icmp_info)
-{ 
-	log_reporter(fmt("w_m_icmp_echo_request : %s", cid$orig_h), 5); 
-	track_icmp_echo_request(cid, icmp) ; 
-} 
-
-
-function track_icmp_echo_request (cid: conn_id, icmp: icmp_info) 
-{
-	log_reporter(fmt("track_icmp_echo_request : %s", cid$orig_h), 5); 
-        local orig = cid$orig_h;
-        local resp = cid$resp_h;
-
-	if (check_scan(orig,resp)) 
-	{
-		NOTICE([$note=ICMPAddressScan, $src=orig,
-			$n=scan_threshold,
-			$msg=fmt("%s has icmp echo scanned %s hosts",
-			orig, scan_threshold)]);
-
-		ICMP::shut_down_thresh_reached[orig] = T;
-		event ICMP::m_w_shut_down_thresh_reached(orig); 
-	} 
+                    NOTICE([$note=ICMPAddressScan, $src=orig,
+                                $n=scan_threshold,
+                                $msg=fmt("%s has icmp echo scanned %s hosts", orig, scan_threshold),
+                                $email_body_sections = vector(format_msg(orig))]);
+            }
 
         if ( detect_conn_pairs )
                 {
                 if ( orig !in conn_pair )
                         {
-                        local empty_peer_set2: set[addr] ; 
+                        local empty_peer_set2: set[addr] ;
                         conn_pair[orig] = empty_peer_set2;
                         }
 
@@ -193,84 +175,96 @@ function track_icmp_echo_request (cid: conn_id, icmp: icmp_info)
                         }
                 }
 }
-@endif 
 
+function track_icmp_query(orig: addr, resp: addr, itype: count)
+{
+	if ( ! check_scan(orig, resp) )
+		return;
+
+	ICMP::shut_down_thresh_reached[orig] = T;
+
+	if (itype==13 || itype == 14) ## timestamp queries
+	        NOTICE([$note=TimestampScan, $src=orig,
+                        $n=scan_threshold,
+                        $msg=fmt("%s has icmp timestamp scan %s hosts",
+                                orig, scan_threshold)]);
+
+	else if (itype==15 || itype == 16 )
+                NOTICE([$note=InfoRequestScan, $src=orig,
+                        $n=scan_threshold,
+                        $msg=fmt("%s has icmp information request scan %s hosts",
+                                orig, scan_threshold)]);
+
+        else
+                NOTICE([$note=AddressMaskScan, $src=orig,
+                        $n=scan_threshold,
+                        $msg=fmt("%s has icmp address mask scan %s hosts",
+                                orig, scan_threshold)]);
+}
+
+event ICMP::probe(orig: addr, resp: addr, itype: count)
+{
+	if ( ! is_authoritative() )
+		return;
+
+	if ( itype == 8 )
+		track_icmp_echo_request(orig, resp);
+	else
+		track_icmp_query(orig, resp, itype);
+}
+
+# What this worker has passed on recently: hosts ping each other all the
+# time, and one message per pair is enough. An optimisation only.
+global sent_probe: set[addr, addr, count] &create_expire=10 mins;
+
+function send_probe(orig: addr, resp: addr, itype: count)
+{
+	if ( Cluster::is_enabled() )
+		{
+		if ( [orig, resp, itype] in sent_probe )
+			return;
+		add sent_probe[orig, resp, itype];
+		}
+
+	# No-op without a cluster; the local event drives the standalone case.
+	Cluster::publish_hrw(Cluster::proxy_pool, orig, ICMP::probe, orig, resp, itype);
+	event ICMP::probe(orig, resp, itype);
+}
+
+event icmp_echo_request(c: connection , info: icmp_info , id: count , seq: count , payload: string )
+{
+	send_probe(c$id$orig_h, c$id$resp_h, 8);
+}
 
 event icmp_sent (c: connection , info: icmp_info )
 {
-	
-	log_reporter(fmt("icmp_sent : %s", c$id$orig_h),11); 
+	# Timestamp, information and address mask requests and replies.
+	if ( info$v6 || info$itype < 13 || info$itype > 18 )
+		return;
 
-	event ICMP::w_m_icmp_sent (c, info) ; 
-
-} 
-
-
-@if ( ! Cluster::is_enabled() || Cluster::local_node_type() == Cluster::MANAGER)
-event ICMP::w_m_icmp_sent(c: connection, icmp: icmp_info ) 
-	{ 
-
-	log_reporter(fmt("w_m_icmp_sent: %s", c$id$orig_h),5); 
-
-	local orig=c$id$orig_h ; 
-	local resp=c$id$resp_h ; 
-
-
-	if (icmp$itype==13 || icmp$itype == 14) # timestamp queries 
-	{ 
-		if (check_scan(orig, resp)) 
-		{
-	              NOTICE([$note=TimestampScan, $src=orig,
-                                $n=scan_threshold,
-                                $msg=fmt("%s has icmp timestamp scan %s hosts",
-                                orig, scan_threshold)]);
-
-                        ICMP::shut_down_thresh_reached[orig] = T;
-		} 
-	} 
-
-
-	if (icmp$itype==15 || icmp$itype == 16 )
-	{ 
-		if (check_scan(orig, resp))
-                {
-                      NOTICE([$note=InfoRequestScan, $src=orig,
-                                $n=scan_threshold,
-                                $msg=fmt("%s has icmp timestamp scan %s hosts",
-                                orig, scan_threshold)]);
-
-                        ICMP::shut_down_thresh_reached[orig] = T;
-                }
-        }
-
-	
-        if (icmp$itype==17|| icmp$itype == 18)
-        {
-                if (check_scan(orig, resp))
-                {
-                      NOTICE([$note=AddressMaskScan, $src=orig,
-                                $n=scan_threshold,
-                                $msg=fmt("%s has icmp timestamp scan %s hosts",
-                                orig, scan_threshold)]);
-
-                        ICMP::shut_down_thresh_reached[orig] = T;
-                }
-        }
-
-
-	} 
-
+	send_probe(c$id$orig_h, c$id$resp_h, info$itype);
+}
 
 event zeek_done()
-        {
-        #for ( orig in distinct_peers )
-        #        scan_summary(distinct_peers, orig);
-	}
+{
+	if ( ! is_authoritative() )
+		return;
 
+        for ( orig in distinct_peers )
+                scan_summary(distinct_peers, orig);
+}
 
-@endif 
+@if ( Cluster::is_enabled() )
+# Which proxy owns a source changes when proxies come and go.
+event Cluster::node_up(name: string, id: string)
+{
+	if ( Cluster::local_node_type() == Cluster::WORKER )
+		clear_table(sent_probe);
+}
 
-event icmp_sent_payload (c: connection , info: icmp_info , payload: string )
-	{
-        #print fmt ("%s: PAYLoad: %s", info, payload);
-	}
+event Cluster::node_down(name: string, id: string)
+{
+	if ( Cluster::local_node_type() == Cluster::WORKER )
+		clear_table(sent_probe);
+}
+@endif
